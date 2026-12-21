@@ -1,0 +1,63 @@
+# Distribuição manual de uma versão já compilada. Não precisa de acesso ao
+# repositório do jogo. Os links expiram e dão acesso só aos arquivos a publicar.
+name: Publicar instalador verificado
+on:
+  workflow_dispatch:
+    inputs:
+      versao:
+        description: Versão sem prefixo
+        required: true
+      arquivos:
+        description: Lista JSON de três pares [URL temporária de release do GitHub, SHA-256]
+        required: true
+
+permissions:
+  contents: write
+concurrency: publicar-windows
+jobs:
+  publicar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Baixar e conferir instalador, mapa de blocos e manifesto
+        env:
+          VERSAO: ${{ inputs.versao }}
+        shell: python
+        run: |
+          import hashlib, json, os, pathlib, re, shutil, urllib.parse, urllib.request
+          v = os.environ["VERSAO"]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", v):
+              raise SystemExit("Versão inválida")
+          exe = "BatalhaDasTresRotas-" + v + ".exe"
+          event = json.loads(pathlib.Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+          files = json.loads(event["inputs"]["arquivos"])
+          class SemRedirecionar(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+          opener = urllib.request.build_opener(SemRedirecionar)
+          for name, (url, digest) in zip([exe, exe+".blockmap", "latest.yml"], files, strict=True):
+              u = urllib.parse.urlsplit(url)
+              if u.scheme != "https" or u.netloc != "release-assets.githubusercontent.com" or not u.path.startswith("/github-production-release-asset/"):
+                  raise SystemExit("Origem inválida")
+              print("::add-mask::" + url, flush=True)
+              try:
+                  with opener.open(url, timeout=100) as source, open(name,"wb") as out:
+                      shutil.copyfileobj(source, out)
+              except Exception:
+                  raise SystemExit("Falha ao obter " + name) from None
+              with open(name, "rb") as f:
+                  if digest != hashlib.file_digest(f, "sha256").hexdigest():
+                      raise SystemExit("SHA-256 diferente em " + name)
+              print(name, digest)
+          meta = pathlib.Path("latest.yml").read_text().splitlines()
+          if "version: "+v not in meta or "path: "+exe not in meta:
+              raise SystemExit("O manifesto não corresponde ao instalador")
+          shutil.copyfile(exe, "TreeLine-Instalador.exe")
+      - name: Liberar download e atualização automática
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSAO: ${{ inputs.versao }}
+        run: |
+          gh release create "launcher-v$VERSAO" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            "BatalhaDasTresRotas-$VERSAO.exe" "BatalhaDasTresRotas-$VERSAO.exe.blockmap" latest.yml TreeLine-Instalador.exe \
+            --title "Tree Line $VERSAO" --notes "Baixe TreeLine-Instalador.exe. Após a instalação, o jogo se atualiza automaticamente." --latest
